@@ -33,6 +33,12 @@ ALLERGEN_ALIASES: dict[str, str] = {
     "walnuts": "tree-nuts",
     "cashew": "tree-nuts",
     "cashews": "tree-nuts",
+    "pecan": "tree-nuts",
+    "pecans": "tree-nuts",
+    "hazelnut": "tree-nuts",
+    "hazelnuts": "tree-nuts",
+    "pistachio": "tree-nuts",
+    "pistachios": "tree-nuts",
     "egg": "eggs",
     "eggs": "eggs",
     "milk": "dairy",
@@ -40,6 +46,9 @@ ALLERGEN_ALIASES: dict[str, str] = {
     "butter": "dairy",
     "cream": "dairy",
     "yogurt": "dairy",
+    "lactose": "dairy",
+    "whey": "dairy",
+    "casein": "dairy",
     "dairy": "dairy",
     "wheat": "gluten",
     "gluten": "gluten",
@@ -49,11 +58,19 @@ ALLERGEN_ALIASES: dict[str, str] = {
     "crab": "shellfish",
     "lobster": "shellfish",
     "shellfish": "shellfish",
+    "fish": "fish",
+    "salmon": "fish",
+    "tuna": "fish",
+    "cod": "fish",
     "soya": "soy",
     "soybean": "soy",
     "soybeans": "soy",
     "tofu": "soy",
     "soy": "soy",
+    "sesame": "sesame",
+    "sesame seed": "sesame",
+    "sesame seeds": "sesame",
+    "tahini": "sesame",
 }
 
 
@@ -124,7 +141,7 @@ class Recipe:
     ingredients: tuple[IngredientSpec, ...]
 
 
-# ponytail: static in-memory catalog; replace with a database or recipe API when >100 recipes.
+# Static synthetic recipe catalog used for deterministic offline evaluation and demos.
 RECIPES: tuple[Recipe, ...] = (
     Recipe(
         id="chickpea-spinach-curry",
@@ -177,7 +194,7 @@ RECIPES: tuple[Recipe, ...] = (
         prep_minutes=15,
         servings=2,
         dietary_tags=("vegan", "vegetarian", "dairy-free"),
-        allergens=("peanuts", "gluten", "soy"),
+        allergens=("peanuts", "sesame", "gluten", "soy"),
         ingredients=(
             IngredientSpec(name="wheat noodles", quantity=200.0, unit="g"),
             IngredientSpec(name="peanut butter", quantity=3.0, unit="tbsp"),

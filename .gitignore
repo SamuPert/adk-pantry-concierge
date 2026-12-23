@@ -15,8 +15,15 @@ venv/
 # Testing & linting
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
 .coverage
 htmlcov/
+
+# Local data & Terraform state
+data/
+infra/terraform/.terraform/
+*.tfstate
+*.tfstate.*
 
 # Environment & local secrets
 .env
