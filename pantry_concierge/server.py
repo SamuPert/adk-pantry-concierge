@@ -35,6 +35,7 @@ def create_server(
     artifact_service_uri: str | None = None,
     enable_web_ui: bool | None = None,
     enable_a2a: bool | None = None,
+    otel_to_cloud: bool | None = None,
 ) -> FastAPI:
     """Build the FastAPI server wrapping the ADK App with health, metrics, and A2A routes."""
     logging.basicConfig(
@@ -57,6 +58,11 @@ def create_server(
         if enable_a2a is not None
         else os.getenv("PANTRY_ENABLE_A2A", "true").lower() == "true"
     )
+    resolved_otel_to_cloud = (
+        otel_to_cloud
+        if otel_to_cloud is not None
+        else os.getenv("PANTRY_OTEL_TO_CLOUD", "false").lower() == "true"
+    )
 
     agents_dir = str(Path(__file__).resolve().parent.parent)
 
@@ -73,6 +79,7 @@ def create_server(
         use_local_storage=False,
         web=resolved_web,
         a2a=resolved_a2a,
+        otel_to_cloud=resolved_otel_to_cloud,
         lifespan=lifespan,
     )
 

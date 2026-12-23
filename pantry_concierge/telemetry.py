@@ -19,6 +19,7 @@ from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.tool_context import ToolContext
 from opentelemetry import metrics, trace
 from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import (
@@ -121,8 +122,24 @@ def configure_telemetry(
     elif os.getenv("PANTRY_CONSOLE_TRACES") == "1":
         provider.add_span_processor(SimpleSpanProcessor(ConsoleSpanExporter()))
 
+    metric_readers = []
+    otlp_metrics_endpoint = os.getenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT") or os.getenv(
+        "OTEL_EXPORTER_OTLP_ENDPOINT"
+    )
+    if exporter is None and otlp_metrics_endpoint:
+        from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
+
+        m_endpoint = (
+            otlp_metrics_endpoint
+            if otlp_metrics_endpoint.rstrip("/").endswith("/v1/metrics")
+            else f"{otlp_metrics_endpoint.rstrip('/')}/v1/metrics"
+        )
+        metric_readers.append(
+            PeriodicExportingMetricReader(OTLPMetricExporter(endpoint=m_endpoint))
+        )
+
     _active_tracer_provider = provider
-    _active_meter_provider = MeterProvider(resource=resource)
+    _active_meter_provider = MeterProvider(resource=resource, metric_readers=metric_readers)
     if not _global_provider_set:
         trace.set_tracer_provider(provider)
         metrics.set_meter_provider(_active_meter_provider)
@@ -150,8 +167,18 @@ class ConciergeObservabilityPlugin(BasePlugin):
         self._agent_stacks: dict[str, list[tuple[str, Span, float]]] = {}
         self._model_spans: dict[tuple[str, str], list[tuple[Span, float]]] = {}
         self._tool_spans: dict[tuple[str, str], tuple[Span, float]] = {}
+        self._bound_meter_provider: MeterProvider | None = None
+        self._tool_counter: Any = None
+        self._guardrail_counter: Any = None
+        self._model_latency: Any = None
+        self._token_counter: Any = None
 
+    def _ensure_instruments(self) -> None:
+        """Bind OTel metric instruments lazily to the active MeterProvider."""
+        if self._tool_counter is not None and self._bound_meter_provider is _active_meter_provider:
+            return
         meter = _get_active_meter()
+        self._bound_meter_provider = _active_meter_provider
         self._tool_counter = meter.create_counter(
             "concierge.tool.calls", description="Total tool invocations"
         )
@@ -219,6 +246,7 @@ class ConciergeObservabilityPlugin(BasePlugin):
             self._agent_stacks.pop(inv_id, None)
 
         guardrail_event = callback_context.state.get("temp:last_guardrail_event")
+        self._ensure_instruments()
         # Close any model span short-circuited by a downstream before_model_callback.
         model_stack = self._model_spans.get((inv_id, agent.name))
         while model_stack:
@@ -246,6 +274,17 @@ class ConciergeObservabilityPlugin(BasePlugin):
             )
         if model_stack is not None and not model_stack:
             self._model_spans.pop((inv_id, agent.name), None)
+
+        if (
+            isinstance(guardrail_event, dict)
+            and guardrail_event.get("type") == "output_allergen_warning"
+        ):
+            allergens = ",".join(str(a) for a in guardrail_event.get("allergens", []))
+            span.set_attribute("concierge.guardrail.blocked", True)
+            span.set_attribute("concierge.guardrail.type", "output_allergen_warning")
+            span.add_event("guardrail.output_warning", {"allergens": allergens})
+            self._guardrail_counter.add(1, {"type": "output_allergen_warning"})
+            _metrics_snapshot["guardrail_blocks"] += 1
 
         duration_ms = round((time.perf_counter() - started) * 1000, 2)
         span.set_attribute("concierge.duration_ms", duration_ms)
@@ -298,6 +337,7 @@ class ConciergeObservabilityPlugin(BasePlugin):
         if not model_stack:
             self._model_spans.pop(key, None)
 
+        self._ensure_instruments()
         usage = getattr(llm_response, "usage_metadata", None)
         if usage is not None:
             if getattr(usage, "prompt_token_count", None) is not None:
@@ -394,6 +434,7 @@ class ConciergeObservabilityPlugin(BasePlugin):
             return None
 
         span, started = entry
+        self._ensure_instruments()
         duration_ms = round((time.perf_counter() - started) * 1000, 2)
         status = str(result.get("status", "ok")) if isinstance(result, dict) else "ok"
         error_code = str(result.get("code", "")) if isinstance(result, dict) else ""
@@ -436,6 +477,7 @@ class ConciergeObservabilityPlugin(BasePlugin):
             return None
 
         span, started = entry
+        self._ensure_instruments()
         duration_ms = round((time.perf_counter() - started) * 1000, 2)
         span.set_attribute("concierge.tool.status", "error")
         span.set_attribute("concierge.duration_ms", duration_ms)

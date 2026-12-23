@@ -1,0 +1,27 @@
+{
+  "name": "pantry_concierge",
+  "description": "Stateful multi-agent Personal Meal & Pantry Concierge built with ADK-Python.",
+  "url": "http://localhost:8080/a2a/pantry_concierge",
+  "version": "0.2.0",
+  "protocolVersion": "0.3.0",
+  "capabilities": {
+    "streaming": true,
+    "pushNotifications": false
+  },
+  "defaultInputModes": ["text/plain"],
+  "defaultOutputModes": ["text/plain"],
+  "skills": [
+    {
+      "id": "meal_planning",
+      "name": "Allergen-Safe Meal Planning",
+      "description": "Discover recipes matching dietary tags, allergens, prep time, and pantry stock, and manage the weekly meal plan.",
+      "tags": ["meals", "recipes", "allergens", "dietary"]
+    },
+    {
+      "id": "pantry_and_budgeting",
+      "name": "Pantry Inventory & Grocery Budgeting",
+      "description": "Track pantry stock, compute missing groceries with unit-mismatch warnings, export Markdown plans, and refine plans to fit weekly budget.",
+      "tags": ["pantry", "groceries", "budget", "shopping"]
+    }
+  ]
+}
