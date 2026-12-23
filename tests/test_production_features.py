@@ -445,3 +445,58 @@ class TestGuardrailsTelemetryAndPersistence:
             card = card_res.json()
             assert card["name"] == "pantry_concierge"
             assert len(card.get("skills", [])) >= 2
+
+
+class TestStrategicModelRouting:
+    """Verify role-based model routing across fast/routing and planning/reasoning tiers."""
+
+    def test_default_build_app_assigns_tiered_models_by_agent_role(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("PANTRY_MODEL", raising=False)
+        monkeypatch.delenv("PANTRY_FAST_MODEL", raising=False)
+        monkeypatch.delenv("PANTRY_PLANNING_MODEL", raising=False)
+
+        concierge_app = build_app()
+        root = concierge_app.root_agent
+        by_name = {agent.name: agent for agent in root.sub_agents}
+        loop_sub = {agent.name: agent for agent in by_name["budget_refiner"].sub_agents}
+
+        assert root.model == "gemini-2.5-flash"
+        assert by_name["grocery_shopper"].model == "gemini-2.5-flash"
+        assert loop_sub["budget_auditor"].model == "gemini-2.5-flash"
+
+        assert by_name["meal_planner"].model == "gemini-2.5-pro"
+        assert loop_sub["budget_optimizer"].model == "gemini-2.5-pro"
+
+    def test_env_vars_configure_fast_and_planning_tiers_independently(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("PANTRY_FAST_MODEL", "gemini-3-flash-preview")
+        monkeypatch.setenv("PANTRY_PLANNING_MODEL", "gemini-3.1-pro-preview")
+
+        concierge_app = build_app()
+        root = concierge_app.root_agent
+        by_name = {agent.name: agent for agent in root.sub_agents}
+        loop_sub = {agent.name: agent for agent in by_name["budget_refiner"].sub_agents}
+
+        assert root.model == "gemini-3-flash-preview"
+        assert by_name["grocery_shopper"].model == "gemini-3-flash-preview"
+        assert loop_sub["budget_auditor"].model == "gemini-3-flash-preview"
+        assert by_name["meal_planner"].model == "gemini-3.1-pro-preview"
+        assert loop_sub["budget_optimizer"].model == "gemini-3.1-pro-preview"
+
+    def test_explicit_fast_and_planning_overrides_in_build_app(self) -> None:
+        fast_llm = ScriptedLlm([text_response("fast")])
+        planning_llm = ScriptedLlm([text_response("planning")])
+
+        concierge_app = build_app(fast_model=fast_llm, planning_model=planning_llm)
+        root = concierge_app.root_agent
+        by_name = {agent.name: agent for agent in root.sub_agents}
+        loop_sub = {agent.name: agent for agent in by_name["budget_refiner"].sub_agents}
+
+        assert root.model is fast_llm
+        assert by_name["grocery_shopper"].model is fast_llm
+        assert loop_sub["budget_auditor"].model is fast_llm
+        assert by_name["meal_planner"].model is planning_llm
+        assert loop_sub["budget_optimizer"].model is planning_llm
