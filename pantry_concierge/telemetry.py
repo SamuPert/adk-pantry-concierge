@@ -1,4 +1,4 @@
-"""OpenTelemetry tracing and privacy-safe structured JSON logging for ADK."""
+"""OpenTelemetry tracing, metrics, and trace-correlated structured JSON logging for ADK."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import time
+from collections import Counter
 from typing import Any
 
 from google.adk.agents.base_agent import BaseAgent
@@ -16,7 +17,8 @@ from google.adk.models.llm_response import LlmResponse
 from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.tool_context import ToolContext
-from opentelemetry import trace
+from opentelemetry import metrics, trace
+from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import (
@@ -29,11 +31,61 @@ from opentelemetry.trace import Span, Status, StatusCode, set_span_in_context
 
 logger = logging.getLogger("pantry_concierge")
 
+_active_tracer_provider: TracerProvider | None = None
+_active_meter_provider: MeterProvider | None = None
+_global_provider_set: bool = False
+_metrics_snapshot: Counter[str] = Counter()
 
-def _log_event(event: str, **fields: Any) -> None:
-    """Emit a privacy-safe structured JSON log line (metadata only, never raw prompts)."""
-    payload = {"event": event, **{k: v for k, v in fields.items() if v is not None}}
-    logger.info(json.dumps(payload, sort_keys=True))
+
+def _span_ids(span: Span | None) -> tuple[str | None, str | None]:
+    if span is None:
+        return None, None
+    ctx = span.get_span_context()
+    if not ctx or not ctx.is_valid:
+        return None, None
+    return format(ctx.trace_id, "032x"), format(ctx.span_id, "016x")
+
+
+def _log_event(
+    event: str,
+    *,
+    span: Span | None = None,
+    invocation_id: str | None = None,
+    **fields: Any,
+) -> None:
+    """Emit a privacy-safe, trace-correlated structured JSON log line (never raw prompts)."""
+    trace_id, span_id = _span_ids(span)
+    payload: dict[str, Any] = {
+        "event": event,
+        "invocation_id": invocation_id,
+        "trace_id": trace_id,
+        "span_id": span_id,
+        **fields,
+    }
+    clean = {k: v for k, v in payload.items() if v is not None}
+    logger.info(json.dumps(clean, sort_keys=True))
+
+
+def get_metrics_snapshot() -> dict[str, int]:
+    """Return a copy of in-process operational metric counters for /metrics and tests."""
+    return dict(_metrics_snapshot)
+
+
+def reset_metrics_snapshot() -> None:
+    """Clear in-process metric counters (used by tests)."""
+    _metrics_snapshot.clear()
+
+
+def _get_active_tracer() -> trace.Tracer:
+    if _active_tracer_provider is not None:
+        return _active_tracer_provider.get_tracer("pantry_concierge")
+    return trace.get_tracer("pantry_concierge")
+
+
+def _get_active_meter() -> metrics.Meter:
+    if _active_meter_provider is not None:
+        return _active_meter_provider.get_meter("pantry_concierge")
+    return metrics.get_meter("pantry_concierge")
 
 
 def configure_telemetry(
@@ -42,53 +94,80 @@ def configure_telemetry(
     *,
     force: bool = False,
 ) -> TracerProvider:
-    """Configure OpenTelemetry tracing with explicit, OTLP, console, or no-op exporter."""
-    existing = trace.get_tracer_provider()
-    if isinstance(existing, TracerProvider) and exporter is None and not force:
-        return existing
+    """Configure OpenTelemetry tracing and metrics with explicit, OTLP, console, or no-op export."""
+    global _active_tracer_provider, _active_meter_provider, _global_provider_set
+
+    if _active_tracer_provider is not None and exporter is None and not force:
+        return _active_tracer_provider
 
     name = service_name or os.getenv("OTEL_SERVICE_NAME", "adk-pantry-concierge")
-    provider = TracerProvider(resource=Resource.create({"service.name": name}))
+    resource = Resource.create({"service.name": name})
+    provider = TracerProvider(resource=resource)
 
+    otlp_endpoint = os.getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") or os.getenv(
+        "OTEL_EXPORTER_OTLP_ENDPOINT"
+    )
     if exporter is not None:
         provider.add_span_processor(SimpleSpanProcessor(exporter))
-    elif os.getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"):
-        try:
-            from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
-                OTLPSpanExporter,
-            )
+    elif otlp_endpoint:
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 
-            provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
-        except ImportError:
-            logger.warning(
-                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT is set, but "
-                "opentelemetry-exporter-otlp-proto-http is not installed."
-            )
+        endpoint = (
+            otlp_endpoint
+            if otlp_endpoint.rstrip("/").endswith("/v1/traces")
+            else f"{otlp_endpoint.rstrip('/')}/v1/traces"
+        )
+        provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint)))
     elif os.getenv("PANTRY_CONSOLE_TRACES") == "1":
         provider.add_span_processor(SimpleSpanProcessor(ConsoleSpanExporter()))
 
-    # ponytail: OTel blocks overriding an existing global TracerProvider;
-    # set_tracer_provider covers first init, and _TRACER_PROVIDER reset handles forced test setup.
-    if force or exporter is not None:
-        trace._TRACER_PROVIDER = provider  # type: ignore[attr-defined]  # noqa: SLF001
-    else:
+    _active_tracer_provider = provider
+    _active_meter_provider = MeterProvider(resource=resource)
+    if not _global_provider_set:
         trace.set_tracer_provider(provider)
+        metrics.set_meter_provider(_active_meter_provider)
+        _global_provider_set = True
     return provider
 
 
+def shutdown_telemetry() -> None:
+    """Flush and shut down the active OpenTelemetry TracerProvider and MeterProvider."""
+    global _active_tracer_provider, _active_meter_provider
+    if _active_tracer_provider is not None:
+        _active_tracer_provider.force_flush()
+        _active_tracer_provider.shutdown()
+        _active_tracer_provider = None
+    if _active_meter_provider is not None:
+        _active_meter_provider.shutdown()
+        _active_meter_provider = None
+
+
 class ConciergeObservabilityPlugin(BasePlugin):
-    """ADK plugin emitting async-safe OpenTelemetry spans and structured JSON logs."""
+    """ADK plugin emitting async-safe OpenTelemetry spans, metrics, and correlated JSON logs."""
 
     def __init__(self, name: str = "concierge_observability") -> None:
         super().__init__(name=name)
-        # Keyed per invocation so concurrent async turns and parallel tool calls never collide.
         self._agent_stacks: dict[str, list[tuple[str, Span, float]]] = {}
-        self._model_spans: dict[tuple[str, str], tuple[Span, float]] = {}
+        self._model_spans: dict[tuple[str, str], list[tuple[Span, float]]] = {}
         self._tool_spans: dict[tuple[str, str], tuple[Span, float]] = {}
+
+        meter = _get_active_meter()
+        self._tool_counter = meter.create_counter(
+            "concierge.tool.calls", description="Total tool invocations"
+        )
+        self._guardrail_counter = meter.create_counter(
+            "concierge.guardrail.blocks", description="Total guardrail blocks and warnings"
+        )
+        self._model_latency = meter.create_histogram(
+            "concierge.model.latency_ms", unit="ms", description="LLM call latency in ms"
+        )
+        self._token_counter = meter.create_counter(
+            "concierge.model.tokens", description="Total LLM input and output tokens"
+        )
 
     @staticmethod
     def _tracer() -> trace.Tracer:
-        return trace.get_tracer("pantry_concierge")
+        return _get_active_tracer()
 
     def _parent_context(self, invocation_id: str) -> Any | None:
         stack = self._agent_stacks.get(invocation_id)
@@ -115,7 +194,9 @@ class ConciergeObservabilityPlugin(BasePlugin):
             },
         )
         self._agent_stacks.setdefault(inv_id, []).append((agent.name, span, time.perf_counter()))
-        _log_event("agent.start", agent=agent.name, status="started")
+        _log_event(
+            "agent.start", span=span, invocation_id=inv_id, agent=agent.name, status="started"
+        )
         return None
 
     async def after_agent_callback(
@@ -129,7 +210,6 @@ class ConciergeObservabilityPlugin(BasePlugin):
         if not stack:
             return None
 
-        # Pop the matching agent span from the top of the stack (or nearest match if unwound).
         pop_idx = next(
             (idx for idx in range(len(stack) - 1, -1, -1) if stack[idx][0] == agent.name),
             len(stack) - 1,
@@ -138,19 +218,46 @@ class ConciergeObservabilityPlugin(BasePlugin):
         if not stack:
             self._agent_stacks.pop(inv_id, None)
 
+        guardrail_event = callback_context.state.get("temp:last_guardrail_event")
         # Close any model span short-circuited by a downstream before_model_callback.
-        dangling_model = self._model_spans.pop((inv_id, agent.name), None)
-        if dangling_model is not None:
-            m_span, m_started = dangling_model
-            m_span.set_attribute(
-                "concierge.duration_ms", round((time.perf_counter() - m_started) * 1000, 2)
-            )
+        model_stack = self._model_spans.get((inv_id, agent.name))
+        while model_stack:
+            m_span, m_started = model_stack.pop()
+            m_duration = round((time.perf_counter() - m_started) * 1000, 2)
+            m_span.set_attribute("concierge.duration_ms", m_duration)
+            status_label = "ok"
+            if isinstance(guardrail_event, dict) and guardrail_event.get("type"):
+                g_type = str(guardrail_event["type"])
+                g_reason = str(guardrail_event.get("reason", "guardrail"))
+                m_span.set_attribute("concierge.guardrail.blocked", True)
+                m_span.set_attribute("concierge.guardrail.type", g_type)
+                m_span.add_event("guardrail.blocked", {"type": g_type, "reason": g_reason})
+                self._guardrail_counter.add(1, {"type": g_type})
+                _metrics_snapshot["guardrail_blocks"] += 1
+                status_label = "blocked"
             m_span.end()
+            _log_event(
+                "model.end",
+                span=m_span,
+                invocation_id=inv_id,
+                agent=agent.name,
+                status=status_label,
+                duration_ms=m_duration,
+            )
+        if model_stack is not None and not model_stack:
+            self._model_spans.pop((inv_id, agent.name), None)
 
         duration_ms = round((time.perf_counter() - started) * 1000, 2)
         span.set_attribute("concierge.duration_ms", duration_ms)
         span.end()
-        _log_event("agent.end", agent=agent.name, status="ok", duration_ms=duration_ms)
+        _log_event(
+            "agent.end",
+            span=span,
+            invocation_id=inv_id,
+            agent=agent.name,
+            status="ok",
+            duration_ms=duration_ms,
+        )
         return None
 
     async def before_model_callback(
@@ -169,8 +276,10 @@ class ConciergeObservabilityPlugin(BasePlugin):
             context=self._parent_context(inv_id),
             attributes=attrs,
         )
-        self._model_spans[(inv_id, agent_name)] = (span, time.perf_counter())
-        _log_event("model.start", agent=agent_name, status="started")
+        self._model_spans.setdefault((inv_id, agent_name), []).append((span, time.perf_counter()))
+        _log_event(
+            "model.start", span=span, invocation_id=inv_id, agent=agent_name, status="started"
+        )
         return None
 
     async def after_model_callback(
@@ -179,23 +288,38 @@ class ConciergeObservabilityPlugin(BasePlugin):
         callback_context: CallbackContext,
         llm_response: LlmResponse,
     ) -> None:
-        key = (callback_context.invocation_id, callback_context.agent_name)
-        entry = self._model_spans.pop(key, None)
-        if entry is None:
+        inv_id = callback_context.invocation_id
+        key = (inv_id, callback_context.agent_name)
+        model_stack = self._model_spans.get(key)
+        if not model_stack:
             return None
 
-        span, started = entry
+        span, started = model_stack.pop()
+        if not model_stack:
+            self._model_spans.pop(key, None)
+
         usage = getattr(llm_response, "usage_metadata", None)
         if usage is not None:
             if getattr(usage, "prompt_token_count", None) is not None:
-                span.set_attribute("gen_ai.usage.input_tokens", int(usage.prompt_token_count))
+                in_tokens = int(usage.prompt_token_count)
+                span.set_attribute("gen_ai.usage.input_tokens", in_tokens)
+                self._token_counter.add(in_tokens, {"direction": "input"})
+                _metrics_snapshot["input_tokens"] += in_tokens
             if getattr(usage, "candidates_token_count", None) is not None:
-                span.set_attribute("gen_ai.usage.output_tokens", int(usage.candidates_token_count))
+                out_tokens = int(usage.candidates_token_count)
+                span.set_attribute("gen_ai.usage.output_tokens", out_tokens)
+                self._token_counter.add(out_tokens, {"direction": "output"})
+                _metrics_snapshot["output_tokens"] += out_tokens
+
         duration_ms = round((time.perf_counter() - started) * 1000, 2)
         span.set_attribute("concierge.duration_ms", duration_ms)
+        self._model_latency.record(duration_ms, {"agent": callback_context.agent_name})
+        _metrics_snapshot["model_calls"] += 1
         span.end()
         _log_event(
             "model.end",
+            span=span,
+            invocation_id=inv_id,
             agent=callback_context.agent_name,
             status="ok",
             duration_ms=duration_ms,
@@ -210,21 +334,26 @@ class ConciergeObservabilityPlugin(BasePlugin):
         error: Exception,
     ) -> None:
         inv_id = callback_context.invocation_id
-        entry = self._model_spans.pop((inv_id, callback_context.agent_name), None)
-        if entry is not None:
-            span, started = entry
+        key = (inv_id, callback_context.agent_name)
+        model_stack = self._model_spans.get(key)
+        if model_stack:
+            span, started = model_stack.pop()
+            if not model_stack:
+                self._model_spans.pop(key, None)
             duration_ms = round((time.perf_counter() - started) * 1000, 2)
             span.set_attribute("concierge.duration_ms", duration_ms)
             span.record_exception(error)
             span.set_status(Status(StatusCode.ERROR, type(error).__name__))
             span.end()
+            _metrics_snapshot["model_errors"] += 1
             _log_event(
                 "model.error",
+                span=span,
+                invocation_id=inv_id,
                 agent=callback_context.agent_name,
                 status="error",
                 duration_ms=duration_ms,
             )
-        # ADK aborts without after_agent/after_run on unhandled model errors; unwind open spans.
         self._close_invocation_spans(inv_id, error=error)
         return None
 
@@ -242,7 +371,14 @@ class ConciergeObservabilityPlugin(BasePlugin):
             attributes={"gen_ai.tool.name": tool.name},
         )
         self._tool_spans[self._tool_key(tool, tool_context)] = (span, time.perf_counter())
-        _log_event("tool.start", agent=tool_context.agent_name, tool=tool.name, status="started")
+        _log_event(
+            "tool.start",
+            span=span,
+            invocation_id=inv_id,
+            agent=tool_context.agent_name,
+            tool=tool.name,
+            status="started",
+        )
         return None
 
     async def after_tool_callback(
@@ -260,11 +396,26 @@ class ConciergeObservabilityPlugin(BasePlugin):
         span, started = entry
         duration_ms = round((time.perf_counter() - started) * 1000, 2)
         status = str(result.get("status", "ok")) if isinstance(result, dict) else "ok"
+        error_code = str(result.get("code", "")) if isinstance(result, dict) else ""
+
         span.set_attribute("concierge.tool.status", status)
         span.set_attribute("concierge.duration_ms", duration_ms)
+        if status == "error" and error_code:
+            span.set_attribute("concierge.tool.error_code", error_code)
+            span.set_status(Status(StatusCode.ERROR, error_code))
+            if "GUARDRAIL" in error_code:
+                span.set_attribute("concierge.guardrail.blocked", True)
+                span.add_event("guardrail.blocked", {"tool": tool.name, "code": error_code})
+                self._guardrail_counter.add(1, {"type": error_code})
+                _metrics_snapshot["guardrail_blocks"] += 1
+
+        self._tool_counter.add(1, {"tool": tool.name, "status": status})
+        _metrics_snapshot["tool_calls"] += 1
         span.end()
         _log_event(
             "tool.end",
+            span=span,
+            invocation_id=tool_context.invocation_id,
             agent=tool_context.agent_name,
             tool=tool.name,
             status=status,
@@ -290,9 +441,13 @@ class ConciergeObservabilityPlugin(BasePlugin):
         span.set_attribute("concierge.duration_ms", duration_ms)
         span.record_exception(error)
         span.set_status(Status(StatusCode.ERROR, type(error).__name__))
+        self._tool_counter.add(1, {"tool": tool.name, "status": "error"})
+        _metrics_snapshot["tool_errors"] += 1
         span.end()
         _log_event(
             "tool.error",
+            span=span,
+            invocation_id=tool_context.invocation_id,
             agent=tool_context.agent_name,
             tool=tool.name,
             status="error",
@@ -303,9 +458,17 @@ class ConciergeObservabilityPlugin(BasePlugin):
     def _close_invocation_spans(self, inv_id: str, *, error: Exception | None = None) -> None:
         """Close any remaining open spans for an invocation (idempotent)."""
         status_label = "error" if error is not None else "ok"
-        for store in (self._tool_spans, self._model_spans):
-            for key in [k for k in store if k[0] == inv_id]:
-                span, started = store.pop(key)
+        for key in [k for k in self._tool_spans if k[0] == inv_id]:
+            span, started = self._tool_spans.pop(key)
+            span.set_attribute(
+                "concierge.duration_ms", round((time.perf_counter() - started) * 1000, 2)
+            )
+            if error is not None:
+                span.record_exception(error)
+                span.set_status(Status(StatusCode.ERROR, type(error).__name__))
+            span.end()
+        for key in [k for k in self._model_spans if k[0] == inv_id]:
+            for span, started in reversed(self._model_spans.pop(key)):
                 span.set_attribute(
                     "concierge.duration_ms", round((time.perf_counter() - started) * 1000, 2)
                 )
@@ -320,7 +483,14 @@ class ConciergeObservabilityPlugin(BasePlugin):
                 span.record_exception(error)
                 span.set_status(Status(StatusCode.ERROR, type(error).__name__))
             span.end()
-            _log_event("agent.end", agent=agent_name, status=status_label, duration_ms=duration_ms)
+            _log_event(
+                "agent.end",
+                span=span,
+                invocation_id=inv_id,
+                agent=agent_name,
+                status=status_label,
+                duration_ms=duration_ms,
+            )
 
     async def after_run_callback(
         self,
