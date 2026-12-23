@@ -140,6 +140,7 @@ def test_cli_live_mode_requires_gemini_api_key() -> None:
         "infra/terraform/versions.tf",
         "evals/concierge.evalset.json",
         "evals/test_config.json",
+        "pantry_concierge/agent.json",
         "README.md",
     ],
 )

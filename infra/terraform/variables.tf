@@ -4,7 +4,7 @@ variable "project_id" {
 }
 
 variable "region" {
-  description = "Google Cloud region for Cloud Run and Artifact Registry."
+  description = "Google Cloud region for Cloud Run, Artifact Registry, and GCS artifacts."
   type        = string
   default     = "europe-west1"
 }
@@ -30,6 +30,24 @@ variable "vertex_location" {
   description = "Vertex AI model location (e.g., global or region)."
   type        = string
   default     = "global"
+}
+
+variable "session_service_uri" {
+  description = "External session backend URI for Cloud Run (e.g., agentengine://... or postgresql+asyncpg://...). Defaults to local ephemeral SQLite only if omitted."
+  type        = string
+  default     = ""
+}
+
+variable "memory_service_uri" {
+  description = "External memory backend URI for Cloud Run (e.g., agentengine://...). Defaults to local ephemeral SQLite only if omitted."
+  type        = string
+  default     = ""
+}
+
+variable "otlp_endpoint" {
+  description = "Optional OTLP HTTP collector endpoint; Cloud Trace export is enabled by default via PANTRY_OTEL_TO_CLOUD=true."
+  type        = string
+  default     = ""
 }
 
 variable "min_instances" {

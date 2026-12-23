@@ -4,14 +4,16 @@ locals {
     "artifactregistry.googleapis.com",
     "cloudtrace.googleapis.com",
     "logging.googleapis.com",
+    "monitoring.googleapis.com",
     "run.googleapis.com",
-    "secretmanager.googleapis.com",
+    "storage.googleapis.com",
   ])
 
   runtime_roles = toset([
     "roles/aiplatform.user",
     "roles/cloudtrace.agent",
     "roles/logging.logWriter",
+    "roles/monitoring.metricWriter",
   ])
 }
 
@@ -32,6 +34,16 @@ resource "google_artifact_registry_repository" "containers" {
   depends_on = [google_project_service.enabled]
 }
 
+resource "google_storage_bucket" "artifacts" {
+  project                     = var.project_id
+  name                        = "${var.project_id}-${var.service_name}-artifacts"
+  location                    = var.region
+  uniform_bucket_level_access = true
+  public_access_prevention    = "enforced"
+
+  depends_on = [google_project_service.enabled]
+}
+
 resource "google_service_account" "runtime" {
   project      = var.project_id
   account_id   = "${var.service_name}-sa"
@@ -45,22 +57,10 @@ resource "google_project_iam_member" "runtime_roles" {
   member   = "serviceAccount:${google_service_account.runtime.email}"
 }
 
-resource "google_secret_manager_secret" "gemini_api_key" {
-  project   = var.project_id
-  secret_id = "${var.service_name}-gemini-api-key"
-
-  replication {
-    auto {}
-  }
-
-  depends_on = [google_project_service.enabled]
-}
-
-resource "google_secret_manager_secret_iam_member" "runtime_secret_accessor" {
-  project   = var.project_id
-  secret_id = google_secret_manager_secret.gemini_api_key.secret_id
-  role      = "roles/secretmanager.secretAccessor"
-  member    = "serviceAccount:${google_service_account.runtime.email}"
+resource "google_storage_bucket_iam_member" "runtime_artifacts_admin" {
+  bucket = google_storage_bucket.artifacts.name
+  role   = "roles/storage.objectAdmin"
+  member = "serviceAccount:${google_service_account.runtime.email}"
 }
 
 resource "google_cloud_run_v2_service" "concierge" {
@@ -112,8 +112,42 @@ resource "google_cloud_run_v2_service" "concierge" {
       }
 
       env {
+        name  = "ARTIFACT_SERVICE_URI"
+        value = "gs://${google_storage_bucket.artifacts.name}"
+      }
+
+      env {
+        name  = "PANTRY_OTEL_TO_CLOUD"
+        value = "true"
+      }
+
+      env {
         name  = "OTEL_SERVICE_NAME"
         value = var.service_name
+      }
+
+      dynamic "env" {
+        for_each = var.session_service_uri != "" ? [var.session_service_uri] : []
+        content {
+          name  = "SESSION_SERVICE_URI"
+          value = env.value
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.memory_service_uri != "" ? [var.memory_service_uri] : []
+        content {
+          name  = "MEMORY_SERVICE_URI"
+          value = env.value
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.otlp_endpoint != "" ? [var.otlp_endpoint] : []
+        content {
+          name  = "OTEL_EXPORTER_OTLP_ENDPOINT"
+          value = env.value
+        }
       }
 
       liveness_probe {
@@ -140,5 +174,6 @@ resource "google_cloud_run_v2_service" "concierge" {
   depends_on = [
     google_project_service.enabled,
     google_project_iam_member.runtime_roles,
+    google_storage_bucket_iam_member.runtime_artifacts_admin,
   ]
 }

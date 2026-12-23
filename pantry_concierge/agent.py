@@ -213,11 +213,11 @@ class ConciergeGuardrailPlugin(BasePlugin):
         if not text:
             return None
 
-        # Allow responses that explicitly describe saving/recalling/blocking an allergen.
+        # Allow responses that explicitly describe blocking or recording an allergen restriction.
         lower = text.lower()
         if any(
             marker in lower
-            for marker in ("blocked", "allergy", "allergen", "avoid", "cannot schedule", "free")
+            for marker in ("blocked", "allergy", "allergen", "cannot schedule", "avoid")
         ):
             return None
 
@@ -231,7 +231,15 @@ class ConciergeGuardrailPlugin(BasePlugin):
             canonical = canonicalize_allergen(str(raw_allergen))
             terms = _CANONICAL_TO_TERMS.get(canonical, {canonical}) | {canonical}
             for term in terms:
-                if re.search(rf"\b{re.escape(term)}\b", lower):
+                escaped = re.escape(term)
+                # Strip targeted negations for this term (e.g., "peanut-free", "no peanuts")
+                # without letting unrelated phrases like "gluten-free" bypass a peanut check.
+                scrubbed = re.sub(
+                    rf"\b(?:no|without|free\s+of)\s+{escaped}\b|\b{escaped}[- ]free\b",
+                    "",
+                    lower,
+                )
+                if re.search(rf"\b{escaped}\b", scrubbed):
                     matched.append(canonical)
                     break
 

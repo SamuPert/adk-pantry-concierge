@@ -8,16 +8,20 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from google.adk.artifacts import InMemoryArtifactService
 from google.adk.memory import InMemoryMemoryService
+from google.adk.models.llm_request import LlmRequest
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from pantry_concierge.agent import build_app
+from pantry_concierge.agent import ConciergeGuardrailPlugin, build_app
 from pantry_concierge.catalog import canonicalize_allergen, get_recipe_by_id
-from pantry_concierge.cli import build_live_services
+from pantry_concierge.cli import _turn_slice, build_live_services
 from pantry_concierge.server import create_server
 from pantry_concierge.telemetry import (
+    ConciergeObservabilityPlugin,
+    configure_telemetry,
     get_metrics_snapshot,
     reset_metrics_snapshot,
 )
@@ -32,7 +36,13 @@ from pantry_concierge.tools import (
     update_pantry_item,
     update_user_preferences,
 )
-from tests.conftest import ScriptedLlm, make_tool_context, send_turn, text_response
+from tests.conftest import (
+    ScriptedLlm,
+    make_tool_context,
+    send_turn,
+    text_response,
+    tool_call_response,
+)
 
 
 class TestDomainFixesAndCrud:
@@ -179,11 +189,15 @@ class TestGuardrailsTelemetryAndPersistence:
             e.get("trace_id") and e.get("span_id") and e.get("invocation_id") for e in log_entries
         )
 
-    async def test_output_guardrail_flags_allergen_in_free_text(
+    async def test_output_guardrail_flags_allergen_even_with_unrelated_free_and_records_telemetry(
         self,
+        span_exporter: InMemorySpanExporter,
         session_service: InMemorySessionService,
     ) -> None:
-        llm = ScriptedLlm([text_response("Try making creamy peanut butter noodles tonight!")])
+        reset_metrics_snapshot()
+        llm = ScriptedLlm(
+            [text_response("Try creamy peanut butter noodles tonight — it is gluten-free!")]
+        )
         concierge_app = build_app(model=llm)
         runner = Runner(app=concierge_app, session_service=session_service)
         await session_service.create_session(
@@ -197,6 +211,190 @@ class TestGuardrailsTelemetryAndPersistence:
         )
         assert "[Safety Notice:" in reply
         assert "peanuts" in reply
+        assert get_metrics_snapshot().get("guardrail_blocks", 0) >= 1
+
+        agent_spans = [
+            s
+            for s in span_exporter.get_finished_spans()
+            if s.name == "concierge.agent.pantry_concierge"
+        ]
+        assert any(
+            dict(s.attributes or {}).get("concierge.guardrail.type") == "output_allergen_warning"
+            for s in agent_spans
+        )
+
+    async def test_output_guardrail_allows_targeted_allergen_free_phrasing(
+        self,
+        session_service: InMemorySessionService,
+    ) -> None:
+        llm = ScriptedLlm([text_response("Try peanut-free chickpea curry tonight!")])
+        concierge_app = build_app(model=llm)
+        runner = Runner(app=concierge_app, session_service=session_service)
+        await session_service.create_session(
+            app_name=concierge_app.name,
+            user_id="u-safe",
+            session_id="s-safe",
+            state={"user:preferences": {"allergens": ["peanuts"], "dietary_tags": []}},
+        )
+        reply, _ = await send_turn(
+            runner, user_id="u-safe", session_id="s-safe", prompt="Any dinner idea?"
+        )
+        assert "[Safety Notice:" not in reply
+
+    async def test_budget_refiner_loop_swaps_over_budget_meal_and_exits(
+        self,
+        session_service: InMemorySessionService,
+    ) -> None:
+        def handler(req: LlmRequest, _: int):
+            _, responses, _ = _turn_slice(req)
+            tools = set(req.tools_dict.keys())
+            responded = [r.name for r in responses if r.name]
+
+            if "update_user_preferences" in tools and "budget_refiner" not in responded:
+                return tool_call_response(("transfer_to_agent", {"agent_name": "budget_refiner"}))
+
+            if "exit_budget_loop" in tools:
+                shop_resps = [
+                    r.response or {} for r in responses if r.name == "build_shopping_list"
+                ]
+                if not shop_resps:
+                    return tool_call_response(("build_shopping_list", {}))
+                if shop_resps[-1].get("within_budget"):
+                    if "exit_budget_loop" not in responded:
+                        return tool_call_response(
+                            ("exit_budget_loop", {"summary": "Now within $10 budget."})
+                        )
+                    return text_response("Meal plan fits within budget.")
+                return text_response("Plan exceeds budget; swapping meal.")
+
+            if "save_meal_plan" in tools:
+                if "save_meal_plan" not in responded:
+                    return tool_call_response(
+                        (
+                            "save_meal_plan",
+                            {
+                                "day": "Monday",
+                                "recipe_id": "chickpea-spinach-curry",
+                                "servings": 2,
+                            },
+                        )
+                    )
+                return text_response("Swapped Monday to Quick Chickpea & Spinach Curry.")
+
+            return text_response("Done.")
+
+        concierge_app = build_app(model=ScriptedLlm(handler=handler))
+        runner = Runner(app=concierge_app, session_service=session_service)
+        await session_service.create_session(
+            app_name=concierge_app.name,
+            user_id="u-budget",
+            session_id="s-budget",
+            state={
+                "user:preferences": {
+                    "allergens": [],
+                    "dietary_tags": [],
+                    "weekly_budget_usd": 10.0,
+                },
+                "user:pantry": {
+                    "chickpeas": {"quantity": 2.0, "unit": "can"},
+                    "brown rice": {"quantity": 200.0, "unit": "g"},
+                },
+                "active_meal_plan": [
+                    {
+                        "day": "monday",
+                        "recipe_id": "lemon-herb-chicken-skillet",
+                        "recipe_title": "Lemon Herb Chicken & Zucchini Skillet",
+                        "servings": 4,
+                    }
+                ],
+            },
+        )
+        reply, _ = await send_turn(
+            runner,
+            user_id="u-budget",
+            session_id="s-budget",
+            prompt="Optimize my plan to fit budget",
+        )
+        assert "budget" in reply.lower()
+        sess = await session_service.get_session(
+            app_name=concierge_app.name, user_id="u-budget", session_id="s-budget"
+        )
+        assert sess is not None
+        assert sess.state["active_meal_plan"][0]["recipe_id"] == "chickpea-spinach-curry"
+
+    async def test_export_meal_plan_artifact_persists_with_artifact_service(
+        self,
+        session_service: InMemorySessionService,
+    ) -> None:
+        artifact_service = InMemoryArtifactService()
+
+        def handler(req: LlmRequest, _: int):
+            _, responses, _ = _turn_slice(req)
+            tools = set(req.tools_dict.keys())
+            responded = [r.name for r in responses if r.name]
+            if "export_meal_plan_artifact" not in tools:
+                return tool_call_response(("transfer_to_agent", {"agent_name": "grocery_shopper"}))
+            if "export_meal_plan_artifact" not in responded:
+                return tool_call_response(
+                    ("export_meal_plan_artifact", {"filename": "weekly_meal_plan.md"})
+                )
+            return text_response("Exported weekly_meal_plan.md.")
+
+        concierge_app = build_app(model=ScriptedLlm(handler=handler))
+        runner = Runner(
+            app=concierge_app,
+            session_service=session_service,
+            artifact_service=artifact_service,
+        )
+        await session_service.create_session(
+            app_name=concierge_app.name,
+            user_id="u-art",
+            session_id="s-art",
+            state={
+                "active_meal_plan": [
+                    {
+                        "day": "monday",
+                        "recipe_id": "chickpea-spinach-curry",
+                        "recipe_title": "Quick Chickpea & Spinach Curry",
+                        "servings": 2,
+                    }
+                ]
+            },
+        )
+        reply, _ = await send_turn(
+            runner, user_id="u-art", session_id="s-art", prompt="Export my meal plan"
+        )
+        assert "weekly_meal_plan.md" in reply
+        saved = await artifact_service.load_artifact(
+            app_name=concierge_app.name,
+            user_id="u-art",
+            session_id="s-art",
+            filename="weekly_meal_plan.md",
+        )
+        assert saved is not None and saved.inline_data is not None
+        assert b"Quick Chickpea & Spinach Curry" in saved.inline_data.data
+
+    async def test_otel_instruments_bind_lazily_after_configure_telemetry(
+        self,
+        session_service: InMemorySessionService,
+    ) -> None:
+        obs = ConciergeObservabilityPlugin()
+        assert obs._tool_counter is None
+
+        exporter = InMemorySpanExporter()
+        configure_telemetry(exporter=exporter, force=True)
+
+        concierge_app = build_app(
+            model=ScriptedLlm([text_response("ok")]),
+            plugins=[obs, ConciergeGuardrailPlugin()],
+        )
+        runner = Runner(app=concierge_app, session_service=session_service)
+        await session_service.create_session(
+            app_name=concierge_app.name, user_id="u-lazy", session_id="s-lazy"
+        )
+        await send_turn(runner, user_id="u-lazy", session_id="s-lazy", prompt="hi")
+        assert obs._tool_counter is not None
+        assert obs._bound_meter_provider is not None
 
     async def test_durable_sqlite_services_persist_across_instances(self, tmp_path: Path) -> None:
         session_db = f"sqlite+aiosqlite:///{tmp_path / 'sessions.db'}"
@@ -241,3 +439,9 @@ class TestGuardrailsTelemetryAndPersistence:
             apps_res = client.get("/list-apps")
             assert apps_res.status_code == 200
             assert "pantry_concierge" in apps_res.json()
+
+            card_res = client.get("/a2a/pantry_concierge/.well-known/agent-card.json")
+            assert card_res.status_code == 200
+            card = card_res.json()
+            assert card["name"] == "pantry_concierge"
+            assert len(card.get("skills", [])) >= 2
