@@ -1,0 +1,28 @@
+services:
+  jaeger:
+    image: jaegertracing/all-in-one:1.62
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+    ports:
+      - "16686:16686" # Jaeger UI
+      - "4318:4318"   # OTLP HTTP receiver
+
+  pantry-concierge:
+    build: .
+    depends_on:
+      - jaeger
+    ports:
+      - "8080:8080"
+    environment:
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - PANTRY_MODEL=${PANTRY_MODEL:-gemini-2.5-flash}
+      - PANTRY_ENABLE_A2A=true
+      - PANTRY_ENABLE_WEB_UI=true
+      - OTEL_SERVICE_NAME=adk-pantry-concierge
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318
+      - LOG_LEVEL=INFO
+    volumes:
+      - pantry_data:/tmp/pantry_concierge_data
+
+volumes:
+  pantry_data:
