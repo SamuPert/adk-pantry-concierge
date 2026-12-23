@@ -12,3 +12,8 @@ output "artifact_registry_repository" {
   description = "Artifact Registry Docker repository path."
   value       = "${var.region}-docker.pkg.dev/${var.project_id}/${google_artifact_registry_repository.containers.repository_id}"
 }
+
+output "artifacts_bucket_name" {
+  description = "GCS bucket name for persistent ADK meal plan artifacts."
+  value       = google_storage_bucket.artifacts.name
+}

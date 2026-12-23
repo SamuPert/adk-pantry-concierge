@@ -47,22 +47,28 @@ jobs:
           docker push "$IMAGE"
           echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
 
-      - name: Deploy with Terraform
+      - name: Set up Terraform
         uses: hashicorp/setup-terraform@v3
 
       - name: Apply Terraform stack
         working-directory: infra/terraform
         env:
+          TF_STATE_BUCKET: ${{ vars.GCP_TF_STATE_BUCKET }}
           TF_VAR_project_id: ${{ vars.GCP_PROJECT_ID }}
           TF_VAR_region: ${{ vars.GCP_REGION || 'europe-west1' }}
           TF_VAR_container_image: ${{ env.IMAGE }}
+          TF_VAR_session_service_uri: ${{ vars.SESSION_SERVICE_URI || '' }}
+          TF_VAR_memory_service_uri: ${{ vars.MEMORY_SERVICE_URI || '' }}
         run: |
-          terraform init
+          terraform init \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="prefix=adk-pantry-concierge/${{ inputs.environment || 'staging' }}"
           terraform plan -out=tfplan
           terraform apply -auto-approve tfplan
           echo "SERVICE_URL=$(terraform output -raw service_url)" >> "$GITHUB_ENV"
 
-      - name: Post-deploy health check
+      - name: Post-deploy health and A2A card check
         run: |
-          TOKEN=$(gcloud auth print-identity-token)
+          TOKEN=$(gcloud auth print-identity-token --audiences="${SERVICE_URL}")
           curl -fsS -H "Authorization: Bearer ${TOKEN}" "${SERVICE_URL}/healthz"
+          curl -fsS -H "Authorization: Bearer ${TOKEN}" "${SERVICE_URL}/a2a/pantry_concierge/.well-known/agent-card.json"

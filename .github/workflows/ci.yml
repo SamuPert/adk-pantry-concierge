@@ -40,10 +40,21 @@ jobs:
       - name: Offline demo smoke test
         run: uv run python -m pantry_concierge.cli --demo
 
-      - name: Multi-stage Docker build and smoke test
+      - name: Multi-stage Docker build, CLI demo, and HTTP/A2A smoke test
         run: |
           docker build -t adk-pantry-concierge .
           docker run --rm adk-pantry-concierge python -m pantry_concierge.cli --demo
+          CID=$(docker run -d -p 8080:8080 -e SESSION_SERVICE_URI=memory:// -e MEMORY_SERVICE_URI=memory:// adk-pantry-concierge)
+          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8080/healthz >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8080/healthz
+          curl -fsS http://127.0.0.1:8080/metrics
+          curl -fsS http://127.0.0.1:8080/a2a/pantry_concierge/.well-known/agent-card.json
 
   terraform-validate:
     runs-on: ubuntu-latest
