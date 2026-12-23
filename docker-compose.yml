@@ -15,7 +15,8 @@ services:
       - "8080:8080"
     environment:
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
-      - PANTRY_MODEL=${PANTRY_MODEL:-gemini-2.5-flash}
+      - PANTRY_FAST_MODEL=${PANTRY_FAST_MODEL:-gemini-2.5-flash}
+      - PANTRY_PLANNING_MODEL=${PANTRY_PLANNING_MODEL:-gemini-2.5-pro}
       - PANTRY_ENABLE_A2A=true
       - PANTRY_ENABLE_WEB_UI=true
       - OTEL_SERVICE_NAME=adk-pantry-concierge

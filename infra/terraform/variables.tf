@@ -20,10 +20,16 @@ variable "container_image" {
   type        = string
 }
 
-variable "pantry_model" {
-  description = "Gemini model name used by the concierge agents."
+variable "pantry_fast_model" {
+  description = "Fast/routing Gemini model tier for coordinator, grocery_shopper, and budget_auditor."
   type        = string
   default     = "gemini-2.5-flash"
+}
+
+variable "pantry_planning_model" {
+  description = "Reasoning/planning Gemini model tier for meal_planner and budget_optimizer."
+  type        = string
+  default     = "gemini-2.5-pro"
 }
 
 variable "vertex_location" {

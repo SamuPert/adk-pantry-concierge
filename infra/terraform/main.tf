@@ -107,8 +107,13 @@ resource "google_cloud_run_v2_service" "concierge" {
       }
 
       env {
-        name  = "PANTRY_MODEL"
-        value = var.pantry_model
+        name  = "PANTRY_FAST_MODEL"
+        value = var.pantry_fast_model
+      }
+
+      env {
+        name  = "PANTRY_PLANNING_MODEL"
+        value = var.pantry_planning_model
       }
 
       env {
