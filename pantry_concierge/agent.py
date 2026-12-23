@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from dataclasses import dataclass
 from typing import Any
 
 from google.adk.agents import LlmAgent, LoopAgent
@@ -307,16 +308,56 @@ class ConciergeGuardrailPlugin(BasePlugin):
         }
 
 
+@dataclass(frozen=True, slots=True)
+class ModelRoutingConfig:
+    """Role-based model routing tiers for latency/cost vs. multi-constraint reasoning."""
+
+    fast_model: str | BaseLlm
+    planning_model: str | BaseLlm
+
+
+def resolve_model_routing(
+    *,
+    model: str | BaseLlm | None = None,
+    fast_model: str | BaseLlm | None = None,
+    planning_model: str | BaseLlm | None = None,
+) -> ModelRoutingConfig:
+    """Resolve fast/routing vs. planning/reasoning models from args or environment."""
+    if model is not None:
+        return ModelRoutingConfig(
+            fast_model=fast_model if fast_model is not None else model,
+            planning_model=planning_model if planning_model is not None else model,
+        )
+    resolved_fast: str | BaseLlm = (
+        fast_model
+        if fast_model is not None
+        else (os.getenv("PANTRY_FAST_MODEL") or os.getenv("PANTRY_MODEL", "gemini-2.5-flash"))
+    )
+    resolved_planning: str | BaseLlm = (
+        planning_model
+        if planning_model is not None
+        else os.getenv("PANTRY_PLANNING_MODEL", "gemini-2.5-pro")
+    )
+    return ModelRoutingConfig(fast_model=resolved_fast, planning_model=resolved_planning)
+
+
 def build_app(
     model: str | BaseLlm | None = None,
     plugins: list[BasePlugin] | None = None,
+    *,
+    fast_model: str | BaseLlm | None = None,
+    planning_model: str | BaseLlm | None = None,
 ) -> App:
-    """Build a fresh multi-agent ADK App with workflow loop, compaction, and plugins."""
-    resolved_model: str | BaseLlm = model or os.getenv("PANTRY_MODEL", "gemini-2.5-flash")
+    """Build a fresh multi-agent ADK App with role-based model routing, compaction, and plugins."""
+    routing = resolve_model_routing(
+        model=model,
+        fast_model=fast_model,
+        planning_model=planning_model,
+    )
 
     meal_planner = LlmAgent(
         name="meal_planner",
-        model=resolved_model,
+        model=routing.planning_model,
         description=(
             "Discovers allergen-safe recipes matching dietary preferences and pantry stock, "
             "and manages the active weekly meal plan."
@@ -343,7 +384,7 @@ def build_app(
 
     grocery_shopper = LlmAgent(
         name="grocery_shopper",
-        model=resolved_model,
+        model=routing.fast_model,
         description=(
             "Updates pantry inventory, computes missing ingredients and budget status, "
             "and exports the weekly meal plan and shopping list artifact."
@@ -369,7 +410,7 @@ def build_app(
 
     budget_auditor = LlmAgent(
         name="budget_auditor",
-        model=resolved_model,
+        model=routing.fast_model,
         description="Evaluates whether the active meal plan fits the weekly grocery budget.",
         static_instruction=(
             "Call build_shopping_list. If within_budget is True, immediately call "
@@ -382,7 +423,7 @@ def build_app(
 
     budget_optimizer = LlmAgent(
         name="budget_optimizer",
-        model=resolved_model,
+        model=routing.planning_model,
         description="Swaps expensive planned meals for higher pantry-match, lower-cost options.",
         static_instruction=(
             "Review the active meal plan with get_meal_plan, search safe alternatives with "
@@ -405,7 +446,7 @@ def build_app(
 
     coordinator = LlmAgent(
         name="pantry_concierge",
-        model=resolved_model,
+        model=routing.fast_model,
         description=(
             "Personal Meal & Pantry Concierge coordinating user preferences, meal planning, "
             "pantry tracking, grocery budgeting, and automated budget refinement."
