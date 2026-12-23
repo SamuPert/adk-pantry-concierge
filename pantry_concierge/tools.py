@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict
-from typing import Any
+from typing import Any, Literal
 
 from google.adk.tools import ToolContext
+from google.genai import types
 from pydantic import ValidationError
 
 from pantry_concierge.catalog import (
@@ -44,7 +45,7 @@ def _load_pantry(tool_context: ToolContext) -> dict[str, dict[str, float | str]]
             continue
         qty_raw = value.get("quantity")
         unit_raw = value.get("unit")
-        if isinstance(qty_raw, bool) or not isinstance(unit_raw, str):
+        if isinstance(qty_raw, bool) or qty_raw is None or not isinstance(unit_raw, str):
             continue
         try:
             qty = float(qty_raw)
@@ -107,6 +108,11 @@ def update_user_preferences(
     Returns:
         Dictionary with ``status`` and updated ``preferences``, or a structured error.
     """
+    if isinstance(max_prep_minutes, bool):
+        return _error("INVALID_PREFERENCES", "max_prep_minutes must be an integer, not a boolean.")
+    if isinstance(weekly_budget_usd, bool):
+        return _error("INVALID_PREFERENCES", "weekly_budget_usd must be a number, not a boolean.")
+
     merged = _load_preferences(tool_context).model_dump()
     if dietary_tags is not None:
         merged["dietary_tags"] = dietary_tags
@@ -142,13 +148,16 @@ def update_pantry_item(
     quantity: float,
     unit: str,
     tool_context: ToolContext,
+    mode: Literal["set", "delta"] = "set",
 ) -> dict[str, Any]:
-    """Add, update, or remove an ingredient in the user's persistent pantry inventory.
+    """Add, update, adjust by delta, or remove an ingredient in the persistent pantry inventory.
 
     Args:
         ingredient: Ingredient name (e.g., ``"chickpeas"``).
-        quantity: Stocked quantity; pass ``0`` to remove the ingredient from the pantry.
+        quantity: Quantity to set (``mode="set"``; pass ``0`` to remove) or delta to add/subtract
+            (``mode="delta"``; negative values decrement stock and remove if <= 0).
         unit: Measurement unit (e.g., ``"can"``, ``"g"``, ``"tbsp"``, ``"count"``).
+        mode: ``"set"`` to overwrite absolute stock or ``"delta"`` to increment/decrement.
 
     Returns:
         Dictionary with ``status``, ``action`` (``"updated"`` or ``"removed"``), and ``items``.
@@ -157,15 +166,34 @@ def update_pantry_item(
     unit_key = normalize_key(unit)
     if not key or not unit_key:
         return _error("INVALID_PANTRY_ITEM", "Both ingredient and unit must be non-empty.")
-    if not math.isfinite(quantity) or quantity < 0:
-        return _error("INVALID_PANTRY_ITEM", "Quantity must be a finite number >= 0.")
+    if isinstance(quantity, bool) or not math.isfinite(quantity):
+        return _error("INVALID_PANTRY_ITEM", "Quantity must be a finite number (not boolean).")
+    if mode not in ("set", "delta"):
+        return _error("INVALID_PANTRY_ITEM", "mode must be 'set' or 'delta'.")
+    if mode == "set" and quantity < 0:
+        return _error("INVALID_PANTRY_ITEM", "Quantity must be >= 0 when mode='set'.")
 
     pantry = _load_pantry(tool_context)
-    if quantity == 0:
+    if mode == "delta":
+        existing = pantry.get(key)
+        if existing is not None:
+            existing_unit = normalize_key(str(existing.get("unit", "")))
+            if existing_unit != unit_key:
+                return _error(
+                    "UNIT_MISMATCH",
+                    f"Cannot apply delta in '{unit_key}' to '{key}' stored in '{existing_unit}'.",
+                )
+            new_qty = round(float(existing["quantity"]) + float(quantity), 3)
+        else:
+            new_qty = round(float(quantity), 3)
+    else:
+        new_qty = round(float(quantity), 3)
+
+    if new_qty <= 0:
         pantry.pop(key, None)
         action = "removed"
     else:
-        pantry[key] = {"quantity": round(float(quantity), 3), "unit": unit_key}
+        pantry[key] = {"quantity": new_qty, "unit": unit_key}
         action = "updated"
 
     tool_context.state["user:pantry"] = pantry
@@ -184,10 +212,13 @@ def search_recipes(
     max_prep_minutes: int | None = None,
     query: str | None = None,
 ) -> dict[str, Any]:
-    """Search synthetic recipes filtered by preferences, allergens, prep time, and pantry match.
+    """Search synthetic recipes filtered by saved preferences, allergens, prep time, and pantry.
+
+    Explicit ``dietary_tag`` is intersected with the user's saved ``dietary_tags`` so saved
+    dietary restrictions are never silently dropped.
 
     Args:
-        dietary_tag: Optional dietary tag filter (e.g., ``"vegan"``, ``"mediterranean"``).
+        dietary_tag: Optional additional dietary tag filter (e.g., ``"mediterranean"``).
         max_prep_minutes: Optional prep-time cap in minutes; defaults to the user's saved limit.
         query: Optional keyword matched against recipe titles, tags, and ingredients.
 
@@ -197,11 +228,13 @@ def search_recipes(
     prefs = _load_preferences(tool_context)
     pantry = _load_pantry(tool_context)
 
-    if max_prep_minutes is not None and max_prep_minutes <= 0:
-        return _error("INVALID_FILTER", "max_prep_minutes must be positive.")
+    if isinstance(max_prep_minutes, bool) or (
+        max_prep_minutes is not None and max_prep_minutes <= 0
+    ):
+        return _error("INVALID_FILTER", "max_prep_minutes must be a positive integer.")
     prep_limit = max_prep_minutes if max_prep_minutes is not None else prefs.max_prep_minutes
 
-    required_tags: list[str]
+    required_tags = list(prefs.dietary_tags)
     if dietary_tag is not None:
         tag_filter = normalize_key(dietary_tag).replace(" ", "-")
         if tag_filter not in ALLOWED_DIETARY_TAGS:
@@ -210,9 +243,8 @@ def search_recipes(
                 "INVALID_FILTER",
                 f"Unsupported dietary_tag '{dietary_tag}'. Allowed: {allowed}.",
             )
-        required_tags = [tag_filter]
-    else:
-        required_tags = list(prefs.dietary_tags)
+        if tag_filter not in required_tags:
+            required_tags.append(tag_filter)
 
     query_clean = normalize_key(query) if query else None
     matches: list[dict[str, Any]] = []
@@ -231,12 +263,19 @@ def search_recipes(
             if query_clean not in searchable:
                 continue
 
-        stocked = sum(
-            1
-            for ing in recipe.ingredients
-            if ing.name in pantry and float(pantry[ing.name].get("quantity", 0)) > 0
-        )
-        match_ratio = round(stocked / len(recipe.ingredients), 2)
+        # Weight pantry match by unit-compatible coverage (capped at 1.0 per ingredient).
+        coverage = 0.0
+        for ing in recipe.ingredients:
+            stocked_item = pantry.get(ing.name)
+            if not stocked_item:
+                continue
+            if normalize_key(str(stocked_item.get("unit", ""))) != ing.unit:
+                continue
+            stocked_qty = float(stocked_item.get("quantity", 0.0))
+            if stocked_qty > 0:
+                coverage += min(1.0, stocked_qty / ing.quantity)
+        match_ratio = round(coverage / len(recipe.ingredients), 2)
+
         matches.append(
             {
                 "id": recipe.id,
@@ -262,6 +301,16 @@ def search_recipes(
     return {"status": "ok", "recipes": matches}
 
 
+def get_meal_plan(tool_context: ToolContext) -> dict[str, Any]:
+    """Return all meals currently scheduled in the active session's meal plan.
+
+    Returns:
+        Dictionary with ``status``, ``meal_plan``, and ``count``.
+    """
+    plan = _load_meal_plan(tool_context)
+    return {"status": "ok", "meal_plan": plan, "count": len(plan)}
+
+
 def save_meal_plan(
     day: str,
     recipe_id: str,
@@ -281,8 +330,8 @@ def save_meal_plan(
     day_clean = normalize_key(day)
     if not day_clean:
         return _error("INVALID_MEAL_PLAN", "day must be non-empty.")
-    if servings < 1 or servings > 12:
-        return _error("INVALID_MEAL_PLAN", "servings must be between 1 and 12.")
+    if isinstance(servings, bool) or servings < 1 or servings > 12:
+        return _error("INVALID_MEAL_PLAN", "servings must be an integer between 1 and 12.")
 
     recipe = get_recipe_by_id(recipe_id)
     if recipe is None:
@@ -318,6 +367,39 @@ def save_meal_plan(
     return {"status": "ok", "entry": entry, "meal_plan": plan}
 
 
+def remove_meal_plan_day(day: str, tool_context: ToolContext) -> dict[str, Any]:
+    """Remove a scheduled day from the active session's meal plan.
+
+    Args:
+        day: Day label to remove (e.g., ``"Monday"``).
+
+    Returns:
+        Dictionary with ``status``, ``removed_day``, and remaining ``meal_plan``, or an error.
+    """
+    day_clean = normalize_key(day)
+    if not day_clean:
+        return _error("INVALID_MEAL_PLAN", "day must be non-empty.")
+
+    plan = _load_meal_plan(tool_context)
+    remaining = [item for item in plan if normalize_key(str(item.get("day", ""))) != day_clean]
+    if len(remaining) == len(plan):
+        return _error("MEAL_PLAN_DAY_NOT_FOUND", f"No meal is scheduled for '{day_clean}'.")
+
+    tool_context.state["active_meal_plan"] = remaining
+    return {"status": "ok", "removed_day": day_clean, "meal_plan": remaining}
+
+
+def clear_meal_plan(tool_context: ToolContext) -> dict[str, Any]:
+    """Clear all scheduled meals from the active session's meal plan.
+
+    Returns:
+        Dictionary with ``status``, ``cleared_count``, and empty ``meal_plan``.
+    """
+    previous = _load_meal_plan(tool_context)
+    tool_context.state["active_meal_plan"] = []
+    return {"status": "ok", "cleared_count": len(previous), "meal_plan": []}
+
+
 def build_shopping_list(tool_context: ToolContext) -> dict[str, Any]:
     """Compute missing groceries and budget status for the active meal plan against pantry stock.
 
@@ -332,8 +414,8 @@ def build_shopping_list(tool_context: ToolContext) -> dict[str, Any]:
     prefs = _load_preferences(tool_context)
     pantry = _load_pantry(tool_context)
 
-    # Aggregate scaled ingredient quantities across all planned meals.
-    aggregated: dict[str, tuple[float, str]] = {}
+    # Key by (ingredient, unit) so recipes with differing units never overwrite each other.
+    aggregated: dict[tuple[str, str], float] = {}
     for raw_entry in plan:
         recipe = get_recipe_by_id(str(raw_entry.get("recipe_id", "")))
         if recipe is None:
@@ -341,14 +423,14 @@ def build_shopping_list(tool_context: ToolContext) -> dict[str, Any]:
         servings = int(raw_entry.get("servings", recipe.servings))
         scale = servings / recipe.servings
         for ing in recipe.ingredients:
-            prev_qty, _ = aggregated.get(ing.name, (0.0, ing.unit))
-            aggregated[ing.name] = (prev_qty + ing.quantity * scale, ing.unit)
+            key = (ing.name, ing.unit)
+            aggregated[key] = aggregated.get(key, 0.0) + ing.quantity * scale
 
     items: list[dict[str, Any]] = []
     warnings: list[str] = []
 
-    for name in sorted(aggregated):
-        total_qty, unit = aggregated[name]
+    for name, unit in sorted(aggregated):
+        total_qty = aggregated[(name, unit)]
         pantry_item = pantry.get(name)
         needed_qty = total_qty
 
@@ -385,4 +467,76 @@ def build_shopping_list(tool_context: ToolContext) -> dict[str, Any]:
         "weekly_budget_usd": budget,
         "within_budget": total_estimated <= budget,
         "over_budget_by_usd": over_by,
+    }
+
+
+def exit_budget_loop(
+    tool_context: ToolContext, summary: str = "Plan is within budget."
+) -> dict[str, Any]:
+    """Signal completion of the budget-refinement loop once the meal plan fits the budget.
+
+    Args:
+        summary: Short explanation of why the budget loop is ending.
+
+    Returns:
+        Dictionary confirming loop escalation.
+    """
+    tool_context.actions.escalate = True
+    return {"status": "ok", "escalated": True, "summary": summary}
+
+
+async def export_meal_plan_artifact(
+    tool_context: ToolContext,
+    filename: str = "weekly_meal_plan.md",
+) -> dict[str, Any]:
+    """Render and persist the active meal plan and shopping list as a Markdown ADK artifact.
+
+    Args:
+        filename: Artifact filename (defaults to ``"weekly_meal_plan.md"``).
+
+    Returns:
+        Dictionary with ``status``, ``filename``, ``version`` (if persisted), and ``markdown``.
+    """
+    plan = _load_meal_plan(tool_context)
+    if not plan:
+        return _error("EMPTY_MEAL_PLAN", "Cannot export an empty meal plan. Add a meal first.")
+
+    shopping = build_shopping_list(tool_context)
+    lines = ["# Weekly Meal Plan", ""]
+    for entry in plan:
+        lines.append(
+            f"- **{str(entry.get('day', '')).title()}**: "
+            f"{entry.get('recipe_title', entry.get('recipe_id'))} "
+            f"({entry.get('servings')} servings)"
+        )
+
+    lines.extend(["", "## Shopping List", ""])
+    for item in shopping.get("items", []):
+        lines.append(
+            f"- {item['ingredient']}: {item['needed_qty']} {item['unit']} "
+            f"(${item['estimated_cost_usd']:.2f})"
+        )
+    lines.extend(
+        [
+            "",
+            f"**Estimated Total:** ${shopping.get('total_estimated_usd', 0.0):.2f} "
+            f"/ ${shopping.get('weekly_budget_usd', 0.0):.2f} "
+            f"(within_budget={shopping.get('within_budget')})",
+        ]
+    )
+    markdown = "\n".join(lines) + "\n"
+
+    artifact_version: int | None = None
+    inv_ctx = getattr(tool_context, "get_invocation_context", None)
+    has_artifact_service = inv_ctx is not None and inv_ctx().artifact_service is not None
+    if has_artifact_service:
+        part = types.Part.from_bytes(data=markdown.encode("utf-8"), mime_type="text/markdown")
+        artifact_version = await tool_context.save_artifact(filename=filename, artifact=part)
+
+    return {
+        "status": "ok",
+        "filename": filename,
+        "persisted": artifact_version is not None,
+        "version": artifact_version,
+        "markdown": markdown,
     }

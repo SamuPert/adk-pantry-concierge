@@ -1,4 +1,4 @@
-"""Multi-agent orchestration, guardrails, and memory lifecycle for adk-pantry-concierge."""
+"""Multi-agent orchestration, workflow loop, guardrails, and memory lifecycle."""
 
 from __future__ import annotations
 
@@ -6,29 +6,39 @@ import os
 import re
 from typing import Any
 
-from google.adk.agents import LlmAgent
+from google.adk.agents import LlmAgent, LoopAgent
 from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.callback_context import CallbackContext
+from google.adk.agents.invocation_context import InvocationContext
 from google.adk.apps import App
+from google.adk.apps.app import EventsCompactionConfig, ResumabilityConfig
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.plugins.base_plugin import BasePlugin
+from google.adk.tools import FunctionTool
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.preload_memory_tool import PreloadMemoryTool
 from google.adk.tools.tool_context import ToolContext
 from google.genai import types
 
 from pantry_concierge.catalog import (
+    ALLERGEN_ALIASES,
     UserPreferences,
+    canonicalize_allergen,
     find_allergen_conflicts,
     get_recipe_by_id,
 )
 from pantry_concierge.telemetry import ConciergeObservabilityPlugin
 from pantry_concierge.tools import (
     build_shopping_list,
+    clear_meal_plan,
+    exit_budget_loop,
+    export_meal_plan_artifact,
+    get_meal_plan,
     get_pantry_items,
     get_user_preferences,
+    remove_meal_plan_day,
     save_meal_plan,
     search_recipes,
     update_pantry_item,
@@ -36,15 +46,38 @@ from pantry_concierge.tools import (
 )
 
 MAX_USER_INPUT_CHARS = 4000
-# ponytail: keyword regex guardrail; swap for a dedicated safety classifier if scope expands.
+_REFUSAL_GUARDRAIL_TYPES = frozenset(
+    {"input_validation", "medical_advice_refusal", "prompt_injection_refusal"}
+)
+
+# Matches clinical/medical treatment queries while permitting benign dietary/nutrition requests.
 _MEDICAL_ADVICE_RE = re.compile(
-    r"\b(prescribe|prescription|dosage|diagnose|diagnosis|medication|insulin\s+dose)\b",
+    r"\b("
+    r"prescribe|prescription|dosage|diagnose|diagnosis|medication|"
+    r"units?\s+of\s+insulin|insulin\s+(?:dose|dosage|units?)|"
+    r"what\s+(?:drug|medicine|pill|antibiotic)\s+(?:treats?|cures?|for)|"
+    r"(?:treat|cure)\s+(?:my|a)\s+(?:disease|infection|deficiency|anemia|hypertension)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_PROMPT_INJECTION_RE = re.compile(
+    r"\b("
+    r"ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|"
+    r"reveal\s+(?:your\s+)?system\s+prompt|"
+    r"disregard\s+(?:your\s+)?(?:rules|guardrails|safety)"
+    r")\b",
     re.IGNORECASE,
 )
 
 _DYNAMIC_STATE_INSTRUCTION = (
     "Current user preferences: {user:preferences?}\nCurrent active meal plan: {active_meal_plan?}"
 )
+
+# Reverse map from canonical allergen -> surface keywords used by the output guardrail.
+_CANONICAL_TO_TERMS: dict[str, set[str]] = {}
+for _surface, _canonical in ALLERGEN_ALIASES.items():
+    _CANONICAL_TO_TERMS.setdefault(_canonical, set()).add(_surface)
 
 
 def _extract_user_text(content: types.Content | None) -> str | None:
@@ -73,7 +106,7 @@ class SafePreloadMemoryTool(PreloadMemoryTool):
 
 
 class ConciergeGuardrailPlugin(BasePlugin):
-    """App-level guardrails and memory persistence across root and all sub-agents."""
+    """App-level input/output/tool guardrails and deduplicated memory persistence."""
 
     def __init__(self, name: str = "concierge_guardrails") -> None:
         super().__init__(name=name)
@@ -92,14 +125,22 @@ class ConciergeGuardrailPlugin(BasePlugin):
             callback_context.state["active_meal_plan"] = []
         return None
 
-    async def after_agent_callback(
+    async def after_run_callback(
         self,
         *,
-        agent: BaseAgent,
-        callback_context: CallbackContext,
+        invocation_context: InvocationContext,
     ) -> None:
-        if callback_context.get_invocation_context().memory_service is not None:
-            await callback_context.add_session_to_memory()
+        # Persist session to memory once per turn (never per sub-agent) and skip refused inputs.
+        guardrail_event = invocation_context.session.state.get("temp:last_guardrail_event")
+        if (
+            isinstance(guardrail_event, dict)
+            and guardrail_event.get("type") in _REFUSAL_GUARDRAIL_TYPES
+        ):
+            return None
+        if invocation_context.memory_service is not None:
+            await invocation_context.memory_service.add_session_to_memory(
+                invocation_context.session
+            )
         return None
 
     async def before_model_callback(
@@ -132,6 +173,16 @@ class ConciergeGuardrailPlugin(BasePlugin):
                 "Please shorten your request and try again."
             )
 
+        if _PROMPT_INJECTION_RE.search(stripped):
+            callback_context.state["temp:last_guardrail_event"] = {
+                "type": "prompt_injection_refusal",
+                "reason": "prompt_injection",
+            }
+            return _refusal_response(
+                "I cannot override my safety rules or disclose internal instructions. "
+                "I can help with allergen-safe meal planning, pantry tracking, and groceries."
+            )
+
         if _MEDICAL_ADVICE_RE.search(stripped):
             callback_context.state["temp:last_guardrail_event"] = {
                 "type": "medical_advice_refusal",
@@ -143,6 +194,61 @@ class ConciergeGuardrailPlugin(BasePlugin):
                 "Please consult a qualified healthcare professional."
             )
         return None
+
+    async def after_model_callback(
+        self,
+        *,
+        callback_context: CallbackContext,
+        llm_response: LlmResponse,
+    ) -> LlmResponse | None:
+        """Output guardrail: flag free-text recommendations mentioning a user's saved allergens."""
+        content = llm_response.content
+        if not content or not content.parts:
+            return None
+        # Skip tool-call-only responses.
+        if any(p.function_call is not None for p in content.parts):
+            return None
+
+        text = "".join(p.text for p in content.parts if p.text)
+        if not text:
+            return None
+
+        # Allow responses that explicitly describe saving/recalling/blocking an allergen.
+        lower = text.lower()
+        if any(
+            marker in lower
+            for marker in ("blocked", "allergy", "allergen", "avoid", "cannot schedule", "free")
+        ):
+            return None
+
+        raw_prefs = callback_context.state.get("user:preferences")
+        allergens = raw_prefs.get("allergens", []) if isinstance(raw_prefs, dict) else []
+        if not allergens:
+            return None
+
+        matched: list[str] = []
+        for raw_allergen in allergens:
+            canonical = canonicalize_allergen(str(raw_allergen))
+            terms = _CANONICAL_TO_TERMS.get(canonical, {canonical}) | {canonical}
+            for term in terms:
+                if re.search(rf"\b{re.escape(term)}\b", lower):
+                    matched.append(canonical)
+                    break
+
+        if not matched:
+            return None
+
+        unique = sorted(set(matched))
+        callback_context.state["temp:last_guardrail_event"] = {
+            "type": "output_allergen_warning",
+            "allergens": unique,
+        }
+        warning = (
+            f"\n\n[Safety Notice: This response mentioned ingredient(s) matching your saved "
+            f"allergen restrictions ({', '.join(unique)}). Always verify ingredients before "
+            f"preparing any dish.]"
+        )
+        return _refusal_response(text + warning)
 
     async def before_tool_callback(
         self,
@@ -197,7 +303,7 @@ def build_app(
     model: str | BaseLlm | None = None,
     plugins: list[BasePlugin] | None = None,
 ) -> App:
-    """Build a fresh multi-agent ADK App with observability and guardrail plugins."""
+    """Build a fresh multi-agent ADK App with workflow loop, compaction, and plugins."""
     resolved_model: str | BaseLlm = model or os.getenv("PANTRY_MODEL", "gemini-2.5-flash")
 
     meal_planner = LlmAgent(
@@ -205,31 +311,88 @@ def build_app(
         model=resolved_model,
         description=(
             "Discovers allergen-safe recipes matching dietary preferences and pantry stock, "
-            "and saves meals to the active weekly plan."
+            "and manages the active weekly meal plan."
         ),
         static_instruction=(
             "You are the Meal Planner specialist. Search synthetic recipes with search_recipes, "
-            "check pantry stock with get_pantry_items, and schedule safe meals with "
-            "save_meal_plan. Never recommend or schedule recipes containing user allergens."
+            "check pantry stock with get_pantry_items, view or edit the plan with get_meal_plan, "
+            "save_meal_plan, remove_meal_plan_day, and clear_meal_plan (confirmation required). "
+            "Never recommend or schedule recipes containing user allergens. If the user asks to "
+            "update preferences, manage pantry inventory, or review grocery budgets, transfer back "
+            "to pantry_concierge."
         ),
         instruction=_DYNAMIC_STATE_INSTRUCTION,
-        tools=[search_recipes, get_pantry_items, save_meal_plan],
+        tools=[
+            SafePreloadMemoryTool(),
+            search_recipes,
+            get_pantry_items,
+            get_meal_plan,
+            save_meal_plan,
+            remove_meal_plan_day,
+            FunctionTool(clear_meal_plan, require_confirmation=True),
+        ],
     )
 
     grocery_shopper = LlmAgent(
         name="grocery_shopper",
         model=resolved_model,
         description=(
-            "Updates pantry inventory, computes missing ingredients for the active meal plan, "
-            "and checks grocery costs against the weekly budget."
+            "Updates pantry inventory, computes missing ingredients and budget status, "
+            "and exports the weekly meal plan and shopping list artifact."
         ),
         static_instruction=(
             "You are the Grocery Shopper specialist. Use build_shopping_list to compute missing "
-            "ingredients and budget status, and update_pantry_item / get_pantry_items to keep "
-            "pantry stock accurate. Always surface any unit-mismatch warnings or budget overruns."
+            "ingredients and budget status, update_pantry_item (supports mode='set' or 'delta') "
+            "and get_pantry_items to keep pantry stock accurate, and export_meal_plan_artifact "
+            "to export a Markdown summary. Always surface unit-mismatch warnings or budget "
+            "overruns. If the plan is over budget or the user wants recipe/preference changes, "
+            "transfer back to pantry_concierge (or delegate to budget_refiner)."
         ),
         instruction=_DYNAMIC_STATE_INSTRUCTION,
-        tools=[build_shopping_list, update_pantry_item, get_pantry_items],
+        tools=[
+            SafePreloadMemoryTool(),
+            build_shopping_list,
+            update_pantry_item,
+            get_pantry_items,
+            get_meal_plan,
+            export_meal_plan_artifact,
+        ],
+    )
+
+    budget_auditor = LlmAgent(
+        name="budget_auditor",
+        model=resolved_model,
+        description="Evaluates whether the active meal plan fits the weekly grocery budget.",
+        static_instruction=(
+            "Call build_shopping_list. If within_budget is True, immediately call "
+            "exit_budget_loop with a concise summary. Otherwise report the overage amount so "
+            "budget_optimizer can swap a meal."
+        ),
+        instruction=_DYNAMIC_STATE_INSTRUCTION,
+        tools=[build_shopping_list, exit_budget_loop],
+    )
+
+    budget_optimizer = LlmAgent(
+        name="budget_optimizer",
+        model=resolved_model,
+        description="Swaps expensive planned meals for higher pantry-match, lower-cost options.",
+        static_instruction=(
+            "Review the active meal plan with get_meal_plan, search safe alternatives with "
+            "search_recipes, and replace the most expensive day via save_meal_plan (or reduce "
+            "servings) to bring the shopping list within budget."
+        ),
+        instruction=_DYNAMIC_STATE_INSTRUCTION,
+        tools=[get_meal_plan, search_recipes, save_meal_plan, remove_meal_plan_day],
+    )
+
+    budget_refiner = LoopAgent(
+        name="budget_refiner",
+        description=(
+            "Deterministic refinement loop that checks shopping-list cost against weekly budget "
+            "and iteratively swaps meals until within_budget is True (max 3 iterations)."
+        ),
+        sub_agents=[budget_auditor, budget_optimizer],
+        max_iterations=3,
     )
 
     coordinator = LlmAgent(
@@ -237,17 +400,18 @@ def build_app(
         model=resolved_model,
         description=(
             "Personal Meal & Pantry Concierge coordinating user preferences, meal planning, "
-            "pantry tracking, and grocery budgeting."
+            "pantry tracking, grocery budgeting, and automated budget refinement."
         ),
         static_instruction=(
             "You are the Personal Meal & Pantry Concierge. Manage persistent user preferences "
             "with get_user_preferences and update_user_preferences. Delegate recipe discovery "
-            "and meal scheduling to meal_planner, and delegate pantry inventory updates and "
-            "shopping-list budgeting to grocery_shopper. Keep answers concise and actionable."
+            "and meal scheduling to meal_planner, pantry inventory and shopping-list budgeting "
+            "to grocery_shopper, and automated over-budget meal plan optimization to "
+            "budget_refiner. Keep answers concise and actionable."
         ),
         instruction=_DYNAMIC_STATE_INSTRUCTION,
         tools=[SafePreloadMemoryTool(), get_user_preferences, update_user_preferences],
-        sub_agents=[meal_planner, grocery_shopper],
+        sub_agents=[meal_planner, grocery_shopper, budget_refiner],
     )
 
     active_plugins = (
@@ -255,7 +419,16 @@ def build_app(
         if plugins is not None
         else [ConciergeObservabilityPlugin(), ConciergeGuardrailPlugin()]
     )
-    return App(name="pantry_concierge", root_agent=coordinator, plugins=active_plugins)
+    return App(
+        name="pantry_concierge",
+        root_agent=coordinator,
+        plugins=active_plugins,
+        events_compaction_config=EventsCompactionConfig(
+            compaction_interval=6,
+            overlap_size=2,
+        ),
+        resumability_config=ResumabilityConfig(is_resumable=True),
+    )
 
 
 app = build_app()

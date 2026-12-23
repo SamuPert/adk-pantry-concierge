@@ -1,4 +1,4 @@
-"""Command-line interface with 100% offline --demo mode and live Gemini mode."""
+"""Command-line interface with 100% offline --demo mode and durable live Gemini mode."""
 
 from __future__ import annotations
 
@@ -8,19 +8,21 @@ import logging
 import os
 import sys
 from collections.abc import AsyncGenerator
+from pathlib import Path
 from typing import Any
 
-from google.adk.memory import InMemoryMemoryService
+from google.adk.artifacts import InMemoryArtifactService
+from google.adk.memory import BaseMemoryService, InMemoryMemoryService, SqliteMemoryService
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.runners import Runner
-from google.adk.sessions import InMemorySessionService
+from google.adk.sessions import BaseSessionService, DatabaseSessionService, InMemorySessionService
 from google.genai import types
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from pantry_concierge.agent import build_app
-from pantry_concierge.telemetry import configure_telemetry
+from pantry_concierge.telemetry import configure_telemetry, shutdown_telemetry
 
 
 def _tool_call_response(*calls: tuple[str, dict[str, Any]]) -> LlmResponse:
@@ -32,10 +34,10 @@ def _text_response(text: str) -> LlmResponse:
     return LlmResponse(content=types.Content(role="model", parts=[types.Part.from_text(text=text)]))
 
 
-def _turn_slice(llm_request: LlmRequest) -> tuple[str, list[types.FunctionResponse], bool]:
-    """Extract latest user prompt, current-turn tool responses, and preloaded memory flag."""
+def _turn_slice(llm_request: LlmRequest) -> tuple[str, list[types.FunctionResponse], str]:
+    """Extract latest user prompt, current-turn tool responses, and preloaded memory snippet."""
     contents = llm_request.contents or []
-    has_memory = False
+    memory_snippets: list[str] = []
     last_user_idx = -1
     last_user_text = ""
 
@@ -45,7 +47,7 @@ def _turn_slice(llm_request: LlmRequest) -> tuple[str, list[types.FunctionRespon
         texts = [p.text for p in content.parts if p.text]
         joined = "\n".join(texts).strip()
         if "<PAST_CONVERSATIONS>" in joined:
-            has_memory = True
+            memory_snippets.append(joined)
             continue
         if (
             not joined
@@ -62,7 +64,37 @@ def _turn_slice(llm_request: LlmRequest) -> tuple[str, list[types.FunctionRespon
             for part in content.parts or []:
                 if part.function_response is not None:
                     responses.append(part.function_response)
-    return last_user_text, responses, has_memory
+    return last_user_text, responses, "\n".join(memory_snippets).strip()
+
+
+def build_live_services(
+    *,
+    session_uri: str | None = None,
+    memory_path: str | None = None,
+) -> tuple[BaseSessionService, BaseMemoryService]:
+    """Build durable SQLite-backed session & memory services (or in-memory if memory://)."""
+    data_dir = Path(os.getenv("PANTRY_DATA_DIR", "./data"))
+    resolved_session = session_uri or os.getenv("SESSION_SERVICE_URI", "")
+    if resolved_session == "memory://":
+        session_service: BaseSessionService = InMemorySessionService()
+    else:
+        if not resolved_session:
+            data_dir.mkdir(parents=True, exist_ok=True)
+            resolved_session = f"sqlite+aiosqlite:///{(data_dir / 'sessions.db').resolve()}"
+        session_service = DatabaseSessionService(db_url=resolved_session)
+
+    resolved_memory = memory_path or os.getenv("MEMORY_SERVICE_URI", "")
+    if resolved_memory == "memory://":
+        memory_service: BaseMemoryService = InMemoryMemoryService()
+    else:
+        if not resolved_memory:
+            data_dir.mkdir(parents=True, exist_ok=True)
+            db_file = str((data_dir / "memory.db").resolve())
+        else:
+            db_file = resolved_memory.removeprefix("sqlite:///")
+        memory_service = SqliteMemoryService(db_path=db_file)
+
+    return session_service, memory_service
 
 
 class DemoScriptedLlm(BaseLlm):
@@ -76,7 +108,7 @@ class DemoScriptedLlm(BaseLlm):
         stream: bool = False,
     ) -> AsyncGenerator[LlmResponse, None]:
         del stream
-        user_text, responses, has_memory = _turn_slice(llm_request)
+        user_text, responses, memory_text = _turn_slice(llm_request)
         lower = user_text.lower()
         available_tools = set(llm_request.tools_dict.keys())
         responded_names = [r.name for r in responses if r.name]
@@ -182,13 +214,18 @@ class DemoScriptedLlm(BaseLlm):
             )
             return
 
-        # Turn 4: Fresh session cross-session memory recall.
+        # Turn 4: Fresh session cross-session memory recall using actual preloaded memory lines.
         if "remember" in lower:
-            if has_memory:
-                yield _text_response(
-                    "From our previous session memory: you follow a vegan diet, have a peanut "
-                    "allergy, and keep a $45.00 weekly grocery budget."
-                )
+            if memory_text:
+                recalled_lines = [
+                    line.strip()
+                    for line in memory_text.splitlines()
+                    if line.strip()
+                    and not line.strip().startswith("<")
+                    and not line.strip().startswith("The following content")
+                ]
+                excerpt = " | ".join(recalled_lines[:2])
+                yield _text_response(f"Recalled from previous session memory: {excerpt}")
             else:
                 yield _text_response("No prior session memory was found.")
             return
@@ -222,106 +259,121 @@ async def run_demo() -> int:
     exporter = InMemorySpanExporter()
     configure_telemetry(exporter=exporter, force=True)
 
-    session_service = InMemorySessionService()
-    memory_service = InMemoryMemoryService()
-    demo_app = build_app(model=DemoScriptedLlm())
-    runner = Runner(
-        app=demo_app,
-        session_service=session_service,
-        memory_service=memory_service,
-    )
+    try:
+        session_service = InMemorySessionService()
+        memory_service = InMemoryMemoryService()
+        artifact_service = InMemoryArtifactService()
+        demo_app = build_app(model=DemoScriptedLlm())
+        runner = Runner(
+            app=demo_app,
+            session_service=session_service,
+            memory_service=memory_service,
+            artifact_service=artifact_service,
+        )
 
-    user_id = "demo-user"
-    session_1 = "demo-session-1"
-    session_2 = "demo-session-2"
-    await session_service.create_session(
-        app_name=demo_app.name, user_id=user_id, session_id=session_1
-    )
-    await session_service.create_session(
-        app_name=demo_app.name, user_id=user_id, session_id=session_2
-    )
+        user_id = "demo-user"
+        session_1 = "demo-session-1"
+        session_2 = "demo-session-2"
+        await session_service.create_session(
+            app_name=demo_app.name, user_id=user_id, session_id=session_1
+        )
+        await session_service.create_session(
+            app_name=demo_app.name, user_id=user_id, session_id=session_2
+        )
 
-    turns = [
-        (
-            session_1,
-            "Set my preferences: vegan diet, peanut allergy, $45 weekly budget, "
-            "and record 2 cans of chickpeas and 200g brown rice in my pantry.",
-        ),
-        (
-            session_1,
-            "Plan Monday dinner for 2 servings. Try spicy peanut noodles first, "
-            "otherwise pick a safe vegan option.",
-        ),
-        (
-            session_1,
-            "Build my shopping list and check my weekly budget.",
-        ),
-        (
-            session_2,
-            "What do you remember about my peanut allergy, vegan preferences, and weekly budget?",
-        ),
-    ]
+        turns = [
+            (
+                session_1,
+                "Set my preferences: vegan diet, peanut allergy, $45 weekly budget, "
+                "and record 2 cans of chickpeas and 200g brown rice in my pantry.",
+            ),
+            (
+                session_1,
+                "Plan Monday dinner for 2 servings. Try spicy peanut noodles first, "
+                "otherwise pick a safe vegan option.",
+            ),
+            (
+                session_1,
+                "Build my shopping list and check my weekly budget.",
+            ),
+            (
+                session_2,
+                "What do you remember about my peanut allergy, vegan preferences, "
+                "and weekly budget?",
+            ),
+        ]
 
-    print("=== adk-pantry-concierge Offline Demo ===")
-    for idx, (sid, prompt) in enumerate(turns, start=1):
-        print(f"\n[Turn {idx} | session={sid}]")
-        print(f"User: {prompt}")
-        reply = await _send_turn(runner, user_id=user_id, session_id=sid, prompt=prompt)
-        print(f"Concierge: {reply}")
+        print("=== adk-pantry-concierge Offline Demo ===")
+        for idx, (sid, prompt) in enumerate(turns, start=1):
+            print(f"\n[Turn {idx} | session={sid}]")
+            print(f"User: {prompt}")
+            reply = await _send_turn(runner, user_id=user_id, session_id=sid, prompt=prompt)
+            print(f"Concierge: {reply}")
 
-    spans = exporter.get_finished_spans()
-    print(f"\n=== Captured OpenTelemetry Spans ({len(spans)}) ===")
-    for span in spans:
-        attrs = dict(span.attributes or {})
-        dur = attrs.get("concierge.duration_ms", "-")
-        status = attrs.get("concierge.tool.status", "")
-        suffix = f" status={status}" if status else ""
-        print(f"  - {span.name} ({dur} ms){suffix}")
-    return 0
+        spans = exporter.get_finished_spans()
+        print(f"\n=== Captured OpenTelemetry Spans ({len(spans)}) ===")
+        for span in spans:
+            attrs = dict(span.attributes or {})
+            dur = attrs.get("concierge.duration_ms", "-")
+            status = attrs.get("concierge.tool.status", "")
+            suffix = f" status={status}" if status else ""
+            print(f"  - {span.name} ({dur} ms){suffix}")
+        return 0
+    finally:
+        shutdown_telemetry()
 
 
 async def run_live(prompt: str | None) -> int:
-    """Run the concierge against live Gemini (requires GEMINI_API_KEY)."""
-    if not os.getenv("GEMINI_API_KEY"):
+    """Run the concierge against live Gemini with durable SQLite sessions and memory."""
+    if not os.getenv("GEMINI_API_KEY") and not os.getenv("GOOGLE_GENAI_USE_VERTEXAI"):
         print(
-            "Error: GEMINI_API_KEY is not set. Export GEMINI_API_KEY for live mode, "
-            "or run with --demo for the offline deterministic walkthrough.",
+            "Error: GEMINI_API_KEY is not set. Export GEMINI_API_KEY (or set "
+            "GOOGLE_GENAI_USE_VERTEXAI=TRUE) for live mode, or run with --demo for the "
+            "offline deterministic walkthrough.",
             file=sys.stderr,
         )
         return 1
 
     configure_telemetry()
-    session_service = InMemorySessionService()
-    memory_service = InMemoryMemoryService()
-    live_app = build_app()
-    runner = Runner(
-        app=live_app,
-        session_service=session_service,
-        memory_service=memory_service,
-    )
+    try:
+        session_service, memory_service = build_live_services()
+        artifact_service = InMemoryArtifactService()
+        live_app = build_app()
+        runner = Runner(
+            app=live_app,
+            session_service=session_service,
+            memory_service=memory_service,
+            artifact_service=artifact_service,
+        )
 
-    user_id = "cli-user"
-    session_id = "cli-session-1"
-    await session_service.create_session(
-        app_name=live_app.name, user_id=user_id, session_id=session_id
-    )
+        user_id = os.getenv("PANTRY_USER_ID", "cli-user")
+        session_id = os.getenv("PANTRY_SESSION_ID", "cli-session-1")
+        existing = await session_service.get_session(
+            app_name=live_app.name, user_id=user_id, session_id=session_id
+        )
+        if existing is None:
+            await session_service.create_session(
+                app_name=live_app.name, user_id=user_id, session_id=session_id
+            )
 
-    if prompt is not None:
-        reply = await _send_turn(runner, user_id=user_id, session_id=session_id, prompt=prompt)
-        print(reply)
+        if prompt is not None:
+            reply = await _send_turn(runner, user_id=user_id, session_id=session_id, prompt=prompt)
+            print(reply)
+            return 0
+
+        print("adk-pantry-concierge live CLI (type 'exit' or Ctrl-D to quit)")
+        while True:
+            try:
+                line = input("\nYou: ").strip()
+            except EOFError:
+                break
+            if not line or line.lower() in {"exit", "quit"}:
+                break
+            reply = await _send_turn(runner, user_id=user_id, session_id=session_id, prompt=line)
+            print(f"Concierge: {reply}")
         return 0
-
-    print("adk-pantry-concierge live CLI (type 'exit' or Ctrl-D to quit)")
-    while True:
-        try:
-            line = input("\nYou: ").strip()
-        except EOFError:
-            break
-        if not line or line.lower() in {"exit", "quit"}:
-            break
-        reply = await _send_turn(runner, user_id=user_id, session_id=session_id, prompt=line)
-        print(f"Concierge: {reply}")
-    return 0
+    finally:
+        shutdown_telemetry()
 
 
 def main(argv: list[str] | None = None) -> int:

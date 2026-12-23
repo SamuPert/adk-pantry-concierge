@@ -10,7 +10,7 @@ import tomllib
 from pathlib import Path
 
 import pytest
-from google.adk.agents import LlmAgent
+from google.adk.agents import LlmAgent, LoopAgent
 from google.adk.apps import App
 
 from pantry_concierge import app, build_app, root_agent
@@ -35,9 +35,12 @@ def test_public_package_exports_and_adk_structure() -> None:
     assert root_agent.name == "pantry_concierge"
 
     sub_agent_names = [agent.name for agent in root_agent.sub_agents]
-    assert len(root_agent.sub_agents) == 2
-    assert set(sub_agent_names) == {"meal_planner", "grocery_shopper"}
-    assert all(isinstance(agent, LlmAgent) for agent in root_agent.sub_agents)
+    assert len(root_agent.sub_agents) == 3
+    assert set(sub_agent_names) == {"meal_planner", "grocery_shopper", "budget_refiner"}
+    by_name = {agent.name: agent for agent in root_agent.sub_agents}
+    assert isinstance(by_name["meal_planner"], LlmAgent)
+    assert isinstance(by_name["grocery_shopper"], LlmAgent)
+    assert isinstance(by_name["budget_refiner"], LoopAgent)
 
     plugin_names = {plugin.name for plugin in app.plugins}
     assert len(app.plugins) >= 2
@@ -50,6 +53,7 @@ def test_public_package_exports_and_adk_structure() -> None:
     assert {a.name for a in fresh_app.root_agent.sub_agents} == {
         "meal_planner",
         "grocery_shopper",
+        "budget_refiner",
     }
 
 
@@ -127,7 +131,15 @@ def test_cli_live_mode_requires_gemini_api_key() -> None:
         "uv.lock",
         ".env.example",
         "Dockerfile",
+        "docker-compose.yml",
         ".github/workflows/ci.yml",
+        ".github/workflows/cd.yml",
+        "infra/terraform/main.tf",
+        "infra/terraform/variables.tf",
+        "infra/terraform/outputs.tf",
+        "infra/terraform/versions.tf",
+        "evals/concierge.evalset.json",
+        "evals/test_config.json",
         "README.md",
     ],
 )
@@ -153,16 +165,20 @@ def test_infrastructure_files_validity() -> None:
 
     dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert "uv sync --frozen" in dockerfile
+    assert "HEALTHCHECK" in dockerfile
+    assert "EXPOSE 8080" in dockerfile
     assert re.search(r"^USER\s+\S+", dockerfile, re.MULTILINE)
-    assert "--demo" in dockerfile
+    assert "pantry_concierge.server:app" in dockerfile
 
     ci_yml = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     for expected_step in (
         "uv sync --frozen",
         "ruff check",
         "ruff format --check",
+        "mypy pantry_concierge",
         "pytest",
         "pantry_concierge.cli --demo",
+        "terraform validate",
     ):
         assert expected_step in ci_yml, f"CI workflow missing step: {expected_step}"
 
